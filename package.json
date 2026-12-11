@@ -1,0 +1,19 @@
+{
+  "name": "joy-media-agent-kit",
+  "version": "1.1.4",
+  "description": "Public skills and local stdio MCP launcher for JOY Media v1.1.4 (Codex, Claude Code, and Cursor).",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "joy-media-agent-kit": "./bin/install-kit.mjs",
+    "joy-media-mcp": "./server/joy-media-mcp.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/acceptance.test.mjs",
+    "install-kit": "node ./bin/install-kit.mjs install",
+    "uninstall-kit": "node ./bin/install-kit.mjs uninstall"
+  }
+}
