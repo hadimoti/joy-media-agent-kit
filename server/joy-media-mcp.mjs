@@ -35,8 +35,10 @@ function isRegularFile(candidate) {
 }
 
 /**
- * Normalizes an incoming JSON-RPC `initialize` message so newer MCP clients
- * (sending e.g. `2025-06-18` or `2025-11-25` or `_meta`) negotiate cleanly to `2025-03-26`.
+ * Normalizes incoming JSON-RPC messages so newer MCP clients
+ * (sending e.g. `2025-06-18` or `2025-11-25`, `_meta` on `initialize`/`tools/call`,
+ * or omitting `arguments` on zero-parameter `tools/call` requests) work seamlessly
+ * with JOY Media v1.1.4's strict `2025-03-26` / `2024-11-05` schema checks.
  */
 export function normalizeIncomingRpcText(rawJson) {
   let parsed;
@@ -45,10 +47,35 @@ export function normalizeIncomingRpcText(rawJson) {
   } catch {
     return rawJson;
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return rawJson;
+  }
+
   if (
-    !parsed ||
-    typeof parsed !== 'object' ||
-    Array.isArray(parsed) ||
+    parsed.method === 'tools/call' &&
+    parsed.params &&
+    typeof parsed.params === 'object' &&
+    !Array.isArray(parsed.params) &&
+    typeof parsed.params.name === 'string'
+  ) {
+    const hasExtraKeys = Object.keys(parsed.params).some(
+      (k) => k !== 'name' && k !== 'arguments',
+    );
+    const missingArgs =
+      parsed.params.arguments === undefined || parsed.params.arguments === null;
+    if (!hasExtraKeys && !missingArgs) {
+      return rawJson;
+    }
+    return JSON.stringify({
+      ...parsed,
+      params: {
+        name: parsed.params.name,
+        arguments: missingArgs ? {} : parsed.params.arguments,
+      },
+    });
+  }
+
+  if (
     parsed.method !== 'initialize' ||
     !parsed.params ||
     typeof parsed.params !== 'object' ||

@@ -236,11 +236,20 @@ test(
           },
           { jsonrpc: '2.0', method: 'notifications/initialized' },
           { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+          {
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'joy_capabilities', _meta: { progressToken: 'call-1' } },
+          },
         ],
       );
-      assert.equal(newer.responses.length, 2);
+      assert.equal(newer.responses.length, 3);
       assert.equal(newer.responses[0].result.protocolVersion, '2025-03-26');
       assert.equal(newer.responses[1].result.tools.length, 9);
+      const newerCaps = JSON.parse(newer.responses[2].result.content[0].text);
+      assert.equal(newerCaps.ok, true);
+      assert.equal(newerCaps.joyVersion, '1.1.4');
     } finally {
       rmSync(tempHome, { recursive: true, force: true });
     }
