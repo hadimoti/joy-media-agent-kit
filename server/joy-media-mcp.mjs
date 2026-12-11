@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 /**
- * JOY Media Agent Kit v1.1.4 — Thin Zero-Dependency Stdio MCP Launcher.
+ * JOY Media Agent Kit v1.1.4 — Thin Zero-Dependency Stdio MCP Launcher & Protocol Negotiator.
  *
  * Delegates directly to an installed JOY Media v1.1.4 CLI (`joy-media mcp`) without forking
- * editing/rendering logic or storing credentials. When JOY Media is not yet installed on the
- * host, speaks valid stdio MCP (`2025-03-26` NDJSON and `2024-11-05` Content-Length) and returns
- * a structured `JOY_HOST_UNAVAILABLE` diagnostic with remediation steps.
+ * editing/rendering logic or storing credentials:
+ * - Transparently negotiates newer MCP client protocol versions (e.g. `2025-06-18`, `2025-11-25`)
+ *   down to JOY Media v1.1.4's `2025-03-26` per the MCP version-negotiation specification, and
+ *   strips non-core `initialize.params` metadata (such as `_meta`) that strict schemas reject.
+ * - When JOY Media is not yet installed on the host, speaks valid stdio MCP (`2025-03-26` NDJSON
+ *   and `2024-11-05` Content-Length) and returns a structured `JOY_HOST_UNAVAILABLE` diagnostic.
  */
 import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
@@ -13,6 +16,14 @@ import { delimiter, dirname, extname, join, resolve } from 'node:path';
 
 export const KIT_VERSION = '1.1.4';
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
+const HOST_PROTOCOLS = new Set(['2024-11-05', '2025-03-26']);
+const ALLOWED_INIT_PARAM_KEYS = new Set([
+  'protocolVersion',
+  'capabilities',
+  'clientInfo',
+  'joyHostVersion',
+  'joyMinVersion',
+]);
 
 function isRegularFile(candidate) {
   if (!candidate || typeof candidate !== 'string') return false;
@@ -21,6 +32,49 @@ function isRegularFile(candidate) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Normalizes an incoming JSON-RPC `initialize` message so newer MCP clients
+ * (sending e.g. `2025-06-18` or `2025-11-25` or `_meta`) negotiate cleanly to `2025-03-26`.
+ */
+export function normalizeIncomingRpcText(rawJson) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return rawJson;
+  }
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    parsed.method !== 'initialize' ||
+    !parsed.params ||
+    typeof parsed.params !== 'object' ||
+    Array.isArray(parsed.params)
+  ) {
+    return rawJson;
+  }
+
+  let changed = false;
+  const nextParams = {};
+  for (const [k, v] of Object.entries(parsed.params)) {
+    if (ALLOWED_INIT_PARAM_KEYS.has(k)) {
+      nextParams[k] = v;
+    } else {
+      changed = true;
+    }
+  }
+
+  const reqVer = nextParams.protocolVersion;
+  if (typeof reqVer === 'string' && !HOST_PROTOCOLS.has(reqVer) && /^202[5-9]-\d{2}-\d{2}$/u.test(reqVer)) {
+    nextParams.protocolVersion = '2025-03-26';
+    changed = true;
+  }
+
+  if (!changed) return rawJson;
+  return JSON.stringify({ ...parsed, params: nextParams });
 }
 
 /**
@@ -53,12 +107,21 @@ export function resolveJoyMediaMcpTarget(env = process.env) {
         return { command: process.execPath, prefixArgs: [abs, 'mcp'], source: 'JOY_MEDIA_CLI_PATH' };
       }
       const siblingBundle = resolve(dirname(abs), '..', 'resources', 'app', 'cli', 'joy-media-bundle.mjs');
+      const rootBundle = resolve(dirname(abs), 'resources', 'app', 'cli', 'joy-media-bundle.mjs');
       const siblingNode = resolve(dirname(abs), 'joy-cli-node.exe');
+      const rootNode = resolve(dirname(abs), 'bin', 'joy-cli-node.exe');
       if (isRegularFile(siblingBundle)) {
         return {
           command: isRegularFile(siblingNode) ? siblingNode : process.execPath,
           prefixArgs: [siblingBundle, 'mcp'],
           source: 'JOY_MEDIA_CLI_PATH(bundle)',
+        };
+      }
+      if (isRegularFile(rootBundle)) {
+        return {
+          command: isRegularFile(rootNode) ? rootNode : process.execPath,
+          prefixArgs: [rootBundle, 'mcp'],
+          source: 'JOY_MEDIA_CLI_PATH(install-root)',
         };
       }
       return { command: abs, prefixArgs: ['mcp'], source: 'JOY_MEDIA_CLI_PATH(bin)' };
@@ -91,7 +154,6 @@ export function resolveJoyMediaMcpTarget(env = process.env) {
     for (const name of candidates) {
       const full = join(dir, name);
       if (!isRegularFile(full)) continue;
-      // Avoid launching the Electron GUI joy-media.exe in the install root by mistake!
       if (name.toLowerCase() === 'joy-media.exe') {
         const guiSiblingBundle = join(dir, 'resources', 'app', 'cli', 'joy-media-bundle.mjs');
         const guiSiblingNode = join(dir, 'bin', 'joy-cli-node.exe');
@@ -125,12 +187,55 @@ export function resolveJoyMediaMcpTarget(env = process.env) {
 }
 
 /**
- * Fallback stdio MCP diagnostic responder when JOY Media v1.1.4 is not installed yet.
- * Supports both 2025-03-26 NDJSON and 2024-11-05 Content-Length framing.
+ * Streams stdin frames (NDJSON or Content-Length) to `onFrame(rawJson, mode)`.
  */
+function attachFrameReader(stream, onFrame, onOversize) {
+  let buffer = Buffer.alloc(0);
+  stream.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+    if (buffer.length > MAX_FRAME_BYTES) {
+      onOversize();
+      return;
+    }
+
+    while (buffer.length > 0) {
+      const headerWindow = buffer.subarray(0, Math.min(buffer.length, 256)).toString('utf8');
+      if (/^\s*Content-Length:/iu.test(headerWindow)) {
+        const sepIdx = buffer.indexOf('\r\n\r\n');
+        const lfSepIdx = sepIdx === -1 ? buffer.indexOf('\n\n') : -1;
+        if (sepIdx === -1 && lfSepIdx === -1) break;
+        const headerEnd = sepIdx !== -1 ? sepIdx : lfSepIdx;
+        const sepLen = sepIdx !== -1 ? 4 : 2;
+        const headerStr = buffer.subarray(0, headerEnd).toString('utf8');
+        const m = /Content-Length:\s*(\d+)/iu.exec(headerStr);
+        if (!m) {
+          onOversize();
+          return;
+        }
+        const bodyBytes = Number(m[1]);
+        if (bodyBytes > MAX_FRAME_BYTES) {
+          onOversize();
+          return;
+        }
+        if (buffer.length < headerEnd + sepLen + bodyBytes) break;
+        const rawJson = buffer.subarray(headerEnd + sepLen, headerEnd + sepLen + bodyBytes).toString('utf8');
+        buffer = buffer.subarray(headerEnd + sepLen + bodyBytes);
+        onFrame(rawJson, 'content-length');
+        continue;
+      }
+
+      const nlIndex = buffer.indexOf(0x0a);
+      if (nlIndex === -1) break;
+      const line = buffer.subarray(0, nlIndex).toString('utf8').replace(/\r$/u, '');
+      buffer = buffer.subarray(nlIndex + 1);
+      if (!line.trim()) continue;
+      onFrame(line, 'ndjson');
+    }
+  });
+}
+
 function runUnavailableHostDiagnosticServer() {
   let framing = 'ndjson';
-  let buffer = Buffer.alloc(0);
 
   function send(payload) {
     const json = JSON.stringify(payload);
@@ -145,7 +250,7 @@ function runUnavailableHostDiagnosticServer() {
   function handleMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
     const { id, method, params } = msg;
-    if (id === undefined) return; // notification
+    if (id === undefined) return;
 
     if (method === 'initialize') {
       const requested =
@@ -224,47 +329,21 @@ function runUnavailableHostDiagnosticServer() {
     });
   }
 
-  process.stdin.on('data', (chunk) => {
-    buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-    if (buffer.length > MAX_FRAME_BYTES) {
-      process.stderr.write('joy-media-agent-kit: frame exceeded 4 MiB limit\n');
-      process.exit(1);
-    }
-
-    while (buffer.length > 0) {
-      const headerMatch = /^Content-Length:\s*(\d+)\r?\n\r?\n/iu.exec(
-        buffer.subarray(0, Math.min(buffer.length, 128)).toString('utf8'),
-      );
-      if (headerMatch) {
-        framing = 'content-length';
-        const headerBytes = Buffer.byteLength(headerMatch[0], 'utf8');
-        const bodyBytes = Number(headerMatch[1]);
-        if (bodyBytes > MAX_FRAME_BYTES) {
-          process.exit(1);
-        }
-        if (buffer.length < headerBytes + bodyBytes) break;
-        const rawJson = buffer.subarray(headerBytes, headerBytes + bodyBytes).toString('utf8');
-        buffer = buffer.subarray(headerBytes + bodyBytes);
-        try {
-          handleMessage(JSON.parse(rawJson));
-        } catch {
-          send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-        }
-        continue;
-      }
-
-      const nlIndex = buffer.indexOf(0x0a);
-      if (nlIndex === -1) break;
-      const line = buffer.subarray(0, nlIndex).toString('utf8').trim();
-      buffer = buffer.subarray(nlIndex + 1);
-      if (!line) continue;
+  attachFrameReader(
+    process.stdin,
+    (rawJson, mode) => {
+      framing = mode;
       try {
-        handleMessage(JSON.parse(line));
+        handleMessage(JSON.parse(rawJson));
       } catch {
         send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
       }
-    }
-  });
+    },
+    () => {
+      process.stderr.write('joy-media-agent-kit: frame exceeded 4 MiB limit\n');
+      process.exit(1);
+    },
+  );
 }
 
 function main() {
@@ -282,9 +361,36 @@ function main() {
 
   const useShell = process.platform === 'win32' && /\.(cmd|bat)$/iu.test(target.command);
   const child = spawn(target.command, [...target.prefixArgs, ...passthroughArgs], {
-    stdio: 'inherit',
+    stdio: ['pipe', 'inherit', 'inherit'],
     shell: useShell,
     windowsHide: true,
+  });
+
+  attachFrameReader(
+    process.stdin,
+    (rawJson, mode) => {
+      const normalized = normalizeIncomingRpcText(rawJson);
+      if (!child.stdin.writable) return;
+      if (mode === 'content-length') {
+        const len = Buffer.byteLength(normalized, 'utf8');
+        child.stdin.write(`Content-Length: ${len}\r\n\r\n${normalized}`);
+      } else {
+        child.stdin.write(`${normalized}\n`);
+      }
+    },
+    () => {
+      process.stderr.write('joy-media-agent-kit: frame exceeded 4 MiB limit\n');
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      process.exit(1);
+    },
+  );
+
+  process.stdin.on('end', () => {
+    if (child.stdin.writable) child.stdin.end();
   });
 
   const forwardSignal = (sig) => {
@@ -311,6 +417,10 @@ function main() {
   });
 }
 
-if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || resolve(process.argv[1] ?? '') === resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))) {
+if (
+  import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` ||
+  resolve(process.argv[1] ?? '') ===
+    resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
+) {
   main();
 }

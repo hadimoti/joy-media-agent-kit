@@ -212,6 +212,35 @@ test(
       const caps = JSON.parse(responses[2].result.content[0].text);
       assert.equal(caps.ok, true);
       assert.equal(caps.joyVersion, '1.1.4');
+
+      // Also verify newer 2025-11-25 client handshake + _meta negotiates down to 2025-03-26 cleanly
+      const newer = await sendNdjsonSession(
+        {
+          ...process.env,
+          JOY_MEDIA_HOME: tempHome,
+          JOY_MEDIA_SQLITE_PATH: join(tempHome, 'profile.sqlite'),
+          JOY_MCP_PROJECTS_ROOT: join(tempHome, 'projects'),
+          JOY_MCP_OUTPUT_ROOT: join(tempHome, 'outputs'),
+        },
+        [
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-11-25',
+              capabilities: {},
+              clientInfo: { name: 'qwen-codex-sdk-client', version: '1.0.0' },
+              _meta: { progressToken: 'init-1' },
+            },
+          },
+          { jsonrpc: '2.0', method: 'notifications/initialized' },
+          { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+        ],
+      );
+      assert.equal(newer.responses.length, 2);
+      assert.equal(newer.responses[0].result.protocolVersion, '2025-03-26');
+      assert.equal(newer.responses[1].result.tools.length, 9);
     } finally {
       rmSync(tempHome, { recursive: true, force: true });
     }
