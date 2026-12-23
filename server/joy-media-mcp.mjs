@@ -1,20 +1,24 @@
 #!/usr/bin/env node
 /**
- * JOY Media Agent Kit v1.1.4 — Thin Zero-Dependency Stdio MCP Launcher & Protocol Negotiator.
+ * JOY Media Agent Kit v1.2.2 — Thin Zero-Dependency Stdio MCP Launcher & Protocol Negotiator.
  *
- * Delegates directly to an installed JOY Media v1.1.4 CLI (`joy-media mcp`) without forking
+ * Delegates directly to an installed JOY Media v1.2.2 CLI (`joy-media mcp`) without forking
  * editing/rendering logic or storing credentials:
  * - Transparently negotiates newer MCP client protocol versions (e.g. `2025-06-18`, `2025-11-25`)
- *   down to JOY Media v1.1.4's `2025-03-26` per the MCP version-negotiation specification, and
- *   strips non-core `initialize.params` metadata (such as `_meta`) that strict schemas reject.
+ *   down to JOY Media v1.2.2's `2025-03-26` per the MCP version-negotiation specification, and
+ *   strips non-core `initialize.params` / `tools/call.params` metadata (such as `_meta`) that
+ *   strict schemas reject, while filling `arguments: {}` on zero-arg `tools/call` requests.
  * - When JOY Media is not yet installed on the host, speaks valid stdio MCP (`2025-03-26` NDJSON
- *   and `2024-11-05` Content-Length) and returns a structured `JOY_HOST_UNAVAILABLE` diagnostic.
+ *   and `2024-11-05` Content-Length), advertises the full 11-tool v1.2.2 MCP schema catalog
+ *   (9 core CLI tools + 2 Desktop live-bridge HTML scene tools), and returns a structured
+ *   `JOY_HOST_UNAVAILABLE` diagnostic on `tools/call`.
  */
 import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { delimiter, dirname, extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-export const KIT_VERSION = '1.1.4';
+export const KIT_VERSION = '1.2.2';
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const HOST_PROTOCOLS = new Set(['2024-11-05', '2025-03-26']);
 const ALLOWED_INIT_PARAM_KEYS = new Set([
@@ -23,6 +27,281 @@ const ALLOWED_INIT_PARAM_KEYS = new Set([
   'clientInfo',
   'joyHostVersion',
   'joyMinVersion',
+]);
+
+/**
+ * Full JOY Media v1.2.2 MCP tool schema catalog (9 core CLI/Desktop tools + 2 Desktop
+ * live-bridge HTML scene tools = 11 total), mirrored verbatim from `@joy-media/agent-tools`.
+ * Used strictly in `JOY_HOST_UNAVAILABLE` fallback mode; live delegated sessions always
+ * return the exact tool list reported by the connected JOY Media host.
+ */
+export const UNAVAILABLE_TOOL_DEFINITIONS = Object.freeze([
+  {
+    name: 'joy_capabilities',
+    description:
+      'List JOY Media host version, MCP protocol support, active filesystem confinement roots, and schema-validated editor operations.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'joy_project_open',
+    description:
+      'Open a saved JOY Media project by catalog projectId or confined projectPath and return its current revision and summary.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 1, maxLength: 256 },
+        projectPath: { type: 'string', minLength: 1, maxLength: 4096 },
+      },
+      oneOf: [{ required: ['projectId'] }, { required: ['projectPath'] }],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'joy_project_inspect',
+    description:
+      'Inspect a saved JOY Media project structure including revision, tracks, clips, visual objects, captions, scenes, and assets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 1, maxLength: 256 },
+        projectPath: { type: 'string', minLength: 1, maxLength: 4096 },
+      },
+      oneOf: [{ required: ['projectId'] }, { required: ['projectPath'] }],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'joy_targets_discover',
+    description:
+      'Discover addressable timeline clips, tracks, visual objects, markers, captions, 3D scene nodes, project assets, or online stock media (kind="stock").',
+    inputSchema: {
+      type: 'object',
+      oneOf: [
+        {
+          type: 'object',
+          properties: {
+            kind: { const: 'stock' },
+            query: { type: 'string', minLength: 1, maxLength: 256 },
+            mediaKind: { enum: ['all', 'image', 'video'] },
+            provider: { enum: ['all', 'pexels', 'pixabay', 'unsplash', 'coverr'] },
+            limit: { type: 'integer', minimum: 1, maximum: 100 },
+            page: { type: 'integer', minimum: 1 },
+            projectId: { type: 'string', minLength: 1, maxLength: 256 },
+            projectPath: { type: 'string', minLength: 1, maxLength: 4096 },
+          },
+          required: ['kind', 'query'],
+          additionalProperties: false,
+        },
+        {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', minLength: 1, maxLength: 256 },
+            projectPath: { type: 'string', minLength: 1, maxLength: 4096 },
+            kind: {
+              enum: [
+                'all',
+                'clips',
+                'tracks',
+                'markers',
+                'captions',
+                'scenes',
+                'objects',
+                'assets',
+              ],
+            },
+            offset: { type: 'integer', minimum: 0 },
+            limit: { type: 'integer', minimum: 1, maximum: 100 },
+          },
+          oneOf: [{ required: ['projectId'] }, { required: ['projectPath'] }],
+          additionalProperties: false,
+        },
+      ],
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: 'joy_edit',
+    description:
+      'Apply one schema-validated JOY editor operation under CAS expectedRevision and durable idempotencyKey.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 1, maxLength: 256 },
+        expectedRevision: { type: 'string', minLength: 1, maxLength: 256 },
+        idempotencyKey: { type: 'string', minLength: 1, maxLength: 256 },
+        operation: {
+          type: 'object',
+          properties: { kind: { type: 'string', minLength: 1, maxLength: 128 } },
+          required: ['kind'],
+        },
+      },
+      required: ['projectId', 'expectedRevision', 'idempotencyKey', 'operation'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+  },
+  {
+    name: 'joy_undo',
+    description:
+      'Undo the latest committed edit on a saved project under CAS expectedRevision and durable idempotencyKey.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 1, maxLength: 256 },
+        expectedRevision: { type: 'string', minLength: 1, maxLength: 256 },
+        idempotencyKey: { type: 'string', minLength: 1, maxLength: 256 },
+      },
+      required: ['projectId', 'expectedRevision', 'idempotencyKey'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'joy_render',
+    description:
+      'Render deterministic media (including zero-poll workprint QC bundle, async master, and bounded master delivery) from a saved project revision into a confined outputPath with CAS revision check and idempotency.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 1, maxLength: 256 },
+        expectedRevision: { type: 'string', minLength: 1, maxLength: 256 },
+        idempotencyKey: { type: 'string', minLength: 1, maxLength: 256 },
+        preset: {
+          enum: [
+            'png',
+            'rgba',
+            'mp4',
+            'prores',
+            'headless-png',
+            'headless-mp4',
+            'workprint',
+            'master',
+          ],
+        },
+        format: { enum: ['png', 'rgba', 'mp4', 'prores'] },
+        outputPath: { type: 'string', minLength: 1, maxLength: 4096 },
+        timeUs: { type: 'integer', minimum: 0 },
+        async: { type: 'boolean' },
+        startUs: { type: 'integer', minimum: 0 },
+        endUs: { type: 'integer', minimum: 1 },
+        width: { type: 'integer', minimum: 2, maximum: 7680 },
+        height: { type: 'integer', minimum: 2, maximum: 7680 },
+        quality: { enum: ['standard', '960x540', 'high'] },
+        rate: { type: 'string', minLength: 1, maxLength: 32 },
+        proofFrameIndex: { type: 'integer', minimum: 0 },
+        strictRange: { type: 'boolean' },
+        deliver: { type: 'boolean' },
+        jobId: { type: 'string', minLength: 1, maxLength: 256 },
+        maxWaitMs: { type: 'integer', minimum: 1, maximum: 600000 },
+      },
+      required: ['projectId', 'expectedRevision', 'idempotencyKey'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'joy_job_cancel',
+    description:
+      'Cancel an in-flight render job by jobId, ensuring terminal canceled state and zero partial published file.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', minLength: 1, maxLength: 128 },
+      },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'joy_list_operations',
+    description:
+      'List static editor and CLI/Studio operation metadata (compatibility view; use joy_capabilities and joy_edit for typed MCP tools).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'joy_scene_write_html',
+    description:
+      'Create or update an offline openfilm-0.1 freeform HTML scene record, bind it to a timeline clip under CAS expectedRevision and idempotencyKey, run a 1-frame smoke seek, and report consoleErrors, missingAssets, and orphanedOverrideSelectors.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 1, maxLength: 256 },
+        expectedRevision: { type: 'string', minLength: 1, maxLength: 256 },
+        idempotencyKey: { type: 'string', minLength: 1, maxLength: 256 },
+        sceneId: { type: 'string', minLength: 1, maxLength: 256 },
+        title: { type: 'string', minLength: 1, maxLength: 200 },
+        entryPath: { type: 'string', minLength: 1, maxLength: 256 },
+        html: { type: 'string', minLength: 1 },
+        files: { type: 'object' },
+        width: { type: 'integer', minimum: 2, maximum: 7680 },
+        height: { type: 'integer', minimum: 2, maximum: 7680 },
+        fps: { type: 'number', minimum: 1, maximum: 240 },
+        startUs: { type: 'integer', minimum: 0 },
+        durationUs: { type: 'integer', minimum: 1 },
+        trackId: { type: 'string', minLength: 1, maxLength: 256 },
+        transparentBackground: { type: 'boolean' },
+      },
+      required: ['projectId', 'expectedRevision', 'idempotencyKey', 'title', 'html', 'durationUs'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'joy_scene_inspect_frame',
+    description:
+      'Render a deterministic frame of an openfilm-0.1 HTML scene at timeUs (with active domOverrides applied) and return pngBase64, width, height, consoleErrors, and orphanedOverrideSelectors for visual self-verification.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 1, maxLength: 256 },
+        sceneId: { type: 'string', minLength: 1, maxLength: 256 },
+        timeUs: { type: 'integer', minimum: 0 },
+        width: { type: 'integer', minimum: 2, maximum: 7680 },
+        height: { type: 'integer', minimum: 2, maximum: 7680 },
+        visualObjectId: { type: 'string', minLength: 1, maxLength: 256 },
+        includeDomOverrides: { type: 'boolean' },
+        mode: { enum: ['scrub', 'render'] },
+      },
+      required: ['projectId', 'sceneId', 'timeUs'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
 ]);
 
 function isRegularFile(candidate) {
@@ -38,7 +317,7 @@ function isRegularFile(candidate) {
  * Normalizes incoming JSON-RPC messages so newer MCP clients
  * (sending e.g. `2025-06-18` or `2025-11-25`, `_meta` on `initialize`/`tools/call`,
  * or omitting `arguments` on zero-parameter `tools/call` requests) work seamlessly
- * with JOY Media v1.1.4's strict `2025-03-26` / `2024-11-05` schema checks.
+ * with JOY Media v1.2.2's strict `2025-03-26` / `2024-11-05` schema checks.
  */
 export function normalizeIncomingRpcText(rawJson) {
   let parsed;
@@ -294,7 +573,7 @@ function runUnavailableHostDiagnosticServer() {
             version: KIT_VERSION,
           },
           instructions:
-            'JOY Media v1.1.4 CLI was not found on this machine. Install JOY Media v1.1.4 from https://github.com/hadimoti/joy-media/releases/tag/v1.1.4 or set JOY_MEDIA_CLI_BUNDLE to joy-media-bundle.mjs.',
+            'JOY Media v1.2.2 CLI was not found on this machine. Install JOY Media v1.2.2 from https://github.com/hadimoti/joy-media/releases/tag/v1.2.2 (or https://joyst.ir/download) or set JOY_MEDIA_CLI_BUNDLE to joy-media-bundle.mjs.',
         },
       });
       return;
@@ -310,33 +589,24 @@ function runUnavailableHostDiagnosticServer() {
         jsonrpc: '2.0',
         id,
         result: {
-          tools: [
-            {
-              name: 'joy_capabilities',
-              description:
-                'Check local JOY Media v1.1.4 host availability, MCP protocol support, and confinement roots.',
-              inputSchema: {
-                type: 'object',
-                properties: {},
-                additionalProperties: false,
-              },
-            },
-          ],
+          tools: UNAVAILABLE_TOOL_DEFINITIONS,
         },
       });
       return;
     }
 
     if (method === 'tools/call') {
+      const requestedTool = params && typeof params.name === 'string' ? params.name : undefined;
       const diagnostic = {
         ok: false,
         code: 'JOY_HOST_UNAVAILABLE',
         kitVersion: KIT_VERSION,
-        requiredHostVersion: '1.1.4',
+        requiredHostVersion: '1.2.2',
+        ...(requestedTool ? { tool: requestedTool } : {}),
         error:
-          'JOY Media v1.1.4 is not installed or not discoverable on PATH / %LOCALAPPDATA%\\Programs\\JOY Media.',
+          'JOY Media v1.2.2 is not installed or not discoverable on PATH / %LOCALAPPDATA%\\Programs\\JOY Media.',
         remediation:
-          'Install JOY Media v1.1.4 from https://github.com/hadimoti/joy-media/releases/tag/v1.1.4 (or https://joyst.ir/download), or set JOY_MEDIA_CLI_BUNDLE=/path/to/joy-media-bundle.mjs.',
+          'Install JOY Media v1.2.2 from https://github.com/hadimoti/joy-media/releases/tag/v1.2.2 (or https://joyst.ir/download), or set JOY_MEDIA_CLI_BUNDLE=/path/to/joy-media-bundle.mjs.',
       };
       send({
         jsonrpc: '2.0',
@@ -444,10 +714,6 @@ function main() {
   });
 }
 
-if (
-  import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` ||
-  resolve(process.argv[1] ?? '') ===
-    resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
-) {
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   main();
 }

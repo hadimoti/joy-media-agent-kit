@@ -1,11 +1,11 @@
 ---
 name: joy-media-desktop
-description: Operate JOY Media v1.1.4 on Windows Desktop via local stdio MCP (`joy-media mcp`) and native UI with strict window/workspace verification, CAS revision safety, bilingual EN/FA RTL support, original-media preservation, and independent export verification.
+description: Operate JOY Media v1.2.2 on Windows Desktop via local stdio MCP (`joy-media mcp`) and native UI with strict window/workspace verification, offline-first asset discovery, CAS revision safety, bilingual EN/FA RTL support, original-media preservation, and independent export verification.
 ---
 
 # JOY Media Desktop
 
-Use this skill when driving JOY Media v1.1.4 on Windows Desktop through the local stdio MCP server (`joy-media mcp`) or bounded Desktop IPC workflows. Read [TOOLS.md](./TOOLS.md) for full tool schemas, `joy_edit` operation payloads, protocol framing, and error codes. For making an open-brief short film end to end in three host turns plus at most one batched repair, pair this guide with [joy-film-craft](../joy-film-craft/SKILL.md).
+Use this skill when driving JOY Media on Windows Desktop through the local stdio MCP server (`joy-media mcp`) or bounded Desktop IPC workflows. Read [TOOLS.md](./TOOLS.md) for full tool schemas, `joy_edit` operation payloads, protocol framing, and error codes. For making an open-brief short film end to end in three host turns plus at most one batched repair, pair this guide with [joy-film-craft](../joy-film-craft/SKILL.md). For finding local offline assets (3D GLBs, HDRIs, PBR textures, LUTs, VFX, 2D graphics, SFX/ambience/music) before using cloud stock, pair with [joy-media-assets](../joy-media-assets/SKILL.md).
 
 ## 1. Window & Workspace Identification
 
@@ -35,11 +35,11 @@ joy-media mcp --projects-root <confined-projects-dir> --output-root <confined-ou
 
 - **Protocol versions:** `2025-03-26` (NDJSON, default) and `2024-11-05` (`Content-Length` framing). Host semver `1.1.4`; max 4 MiB JSON-RPC message; stdout carries JSON-RPC frames only.
 - **Live shipped MCP tools (9 total):**
-  - `joy_capabilities` — Inspect host version, supported MCP protocol versions, active `allowedProjectRoots` / `allowedOutputRoots`, render presets, and supported edit operations.
+  - `joy_capabilities` — Inspect host version, supported MCP protocol versions, active `allowedProjectRoots` / `allowedOutputRoots`, render presets, configured `stockProviders` status (boolean/source only; zero key characters disclosed), and supported edit operations.
   - `joy_project_open` — Open a saved project by `projectId` or confined `projectPath` (read-only `?immutable=1` SQLite for `.joyproj`) and read `revision` and summary.
   - `joy_project_inspect` — Inspect composition dimensions, tracks, clips, `visualObjects`, captions, 3D scenes, assets, `capabilities` (`geometry` sidecar + supported ops/presets), and `fonts`.
-  - `joy_targets_discover` — Paginate addressable `clips`, `tracks`, `markers`, `captions`, `scenes`, and `objects`.
-  - `joy_edit` — Apply one schema-validated operation (`dependsOn: []`, including fused `scene.importAndPlace`, `scene.placeScene`, and `scene.placePreset`) under CAS `expectedRevision` and `idempotencyKey`.
+  - `joy_targets_discover` — Paginate addressable project targets (`clips`, `tracks`, `markers`, `captions`, `scenes`, `objects`, `assets`) or search configured stock media via `kind: "stock"` (`query`, optional `mediaKind`, `provider`, `limit`, `page`; `projectId` optional).
+  - `joy_edit` — Apply one schema-validated operation (`dependsOn: []`, including fused `scene.importAndPlace`, `scene.placeScene`, `scene.placePreset`, and `stock.importAndPlace` to download, stage into `.joyproj`, and place stock media onto a timeline track in one atomic commit) under CAS `expectedRevision` and `idempotencyKey`.
   - `joy_undo` — Roll back the latest committed edit under CAS `expectedRevision` and `idempotencyKey`.
   - `joy_render` — Render deterministic `png`, `rgba`, `mp4`, `prores`, `headless-png`, `headless-mp4`, zero-poll QC `workprint`, async `master`, or bounded `deliver: true` master delivery into confined `allowedOutputRoots`.
   - `joy_job_cancel` — Cancel an async `joy_render` job cleanly with zero partial artifact (`partialFilePresent: false`).
@@ -62,10 +62,18 @@ See [TOOLS.md](./TOOLS.md) for complete schemas, arguments, and error handling.
 ## 6. Original Media Safety & Honest Output Verification
 
 - **Preserve originals:** Never overwrite, rename, or delete imported source media or project-owned originals. `joy_render` outputs are confined to `--output-root` and strictly refused inside `.joyproj` directories (`MCP_PATH_CONFINEMENT_VIOLATION`).
-- **Offline / zero unexpected spend:** Local MCP and CLI tools run offline with zero external network calls.
+- **Offline-first Asset Library & scoped stock network boundary:** Project opens, edits, and renders run offline with zero external network requests. Check the local offline Asset Library first via [joy-media-assets](../joy-media-assets/SKILL.md) (and `joy-media assets list --library <dir> --search <term> --json`) before calling cloud stock actions (`joy_targets_discover` with `kind: "stock"`, `joy_edit` with `stock.importAndPlace`, or `joy-media stock ...`), which contact configured stock providers (`pexels`, `pixabay`, `unsplash`, `coverr`). Never modify or overwrite files inside the local Asset Library.
 - **Honest verification:** Separate each claim in your final report:
   1. Handshake (`initialize` / `ping` / `tools/list`)
   2. Window binding + observed `projectId` and `revision`
   3. Edit/undo receipt (`previousRevision` -> `revision`, `idempotencyKey`)
   4. Render receipt (`outputPath`, `bytes`, `sha256`)
   5. **Independent decode verification:** Probe/decode delivered artifacts with `ffprobe`, full PNG/MP4 frame decode, or `joy-media verify export <file.mp4> --json` (and compare pre/post pixels or hashes) before claiming delivery.
+
+## v1.2.2 surfaces
+
+Confirm flags with `joy-media <command> --help`. Additional v1.2.x surfaces:
+
+- `joy-media assets list|import|inspect` + [joy-media-assets](../joy-media-assets/SKILL.md) (`_index/find-assets.mjs`) for local offline discovery across 37,134 categorized assets before cloud stock.
+- `joy-media agent chat|run|probe|config|provider|model|slot|models` drives the built-in Joy Agent (`run` mutates only with `--apply`; never pass API keys on the command line).
+- `joy-media stock auth|search|pull`, `joy-media worker status|speech|upscale|denoise`, `joy-media render cover|gif|sequence|storyboard|bus`, `joy-media catalog list|show`, `joy-media job start|list|show|wait|cancel`, `joy-media qc <file>`, `joy-media doctor` / `doctor-local`, `joy-media workflow list|inspect`, and `joy-media graph inspect`.

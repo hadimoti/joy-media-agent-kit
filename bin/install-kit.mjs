@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * JOY Media Agent Kit v1.1.4 — Offline Installer & Uninstaller for Codex, Claude Code, and Cursor.
+ * JOY Media Agent Kit v1.2.2 — Offline Installer & Uninstaller for Codex, Antigravity/Gemini,
+ * Qwen Code, Grok CLI, Claude Code, and Cursor.
  *
  * Enforces strict local-only path validation (refuses URLs, UNC/device paths, `..` traversal,
  * and symlinks/junctions), preserves unrelated user skills and MCP servers, and records SHA-256 receipts.
@@ -25,13 +26,27 @@ import {
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const KIT_VERSION = '1.1.4';
+export const KIT_VERSION = '1.2.2';
 export const BUNDLE_SKILLS = Object.freeze({
   'joy-media-desktop': ['SKILL.md', 'TOOLS.md'],
   'joy-media-cli': ['SKILL.md', 'RECIPES.md'],
   'joy-film-craft': ['SKILL.md', 'NOTICE.md'],
+  'joy-media-assets': ['SKILL.md', 'TAXONOMY.md'],
 });
-const SUPPORTED_CLIENTS = Object.freeze(['codex', 'claude', 'cursor']);
+export const SUPPORTED_CLIENTS = Object.freeze([
+  'codex',
+  'claude',
+  'cursor',
+  'gemini',
+  'qwen',
+  'grok',
+]);
+const CLIENT_ALIASES = Object.freeze({
+  antigravity: 'gemini',
+});
+const GROK_BLOCK_BEGIN = '# joy-media-agent-kit:begin';
+const GROK_BLOCK_END = '# joy-media-agent-kit:end';
+const USAGE_CLIENT_LIST = 'all|codex|claude|cursor|gemini|antigravity|qwen|grok';
 const URL_SCHEME_RE = /(?:https?|wss?|ftp|file):\/\/|^(?:data|javascript):/iu;
 
 class KitCliError extends Error {
@@ -213,24 +228,25 @@ function parseKitArgs(argv, usageText) {
   }
 
   if (!targetDir) throw new KitCliError('USAGE_ERROR', usageText, 2);
-  const clients =
+  const rawClients =
     clientArg === 'all'
       ? [...SUPPORTED_CLIENTS]
       : clientArg
           .split(',')
           .map((c) => c.trim().toLowerCase())
-          .filter(Boolean);
-  if (clients.length === 0 || clients.some((c) => !SUPPORTED_CLIENTS.includes(c))) {
+          .filter(Boolean)
+          .map((c) => CLIENT_ALIASES[c] ?? c);
+  if (rawClients.length === 0 || rawClients.some((c) => !SUPPORTED_CLIENTS.includes(c))) {
     throw new KitCliError(
       'USAGE_ERROR',
-      `Unsupported --client "${clientArg}". Allowed: all, ${SUPPORTED_CLIENTS.join(', ')}.`,
+      `Unsupported --client "${clientArg}". Allowed: all, ${SUPPORTED_CLIENTS.join(', ')}, antigravity.`,
       2,
     );
   }
 
   assertSafePathSyntax(targetDir, '<targetDir>');
   const resolvedTarget = isAbsolute(targetDir) ? resolve(targetDir) : resolve(process.cwd(), targetDir);
-  return { targetDir: resolvedTarget, clients: [...new Set(clients)] };
+  return { targetDir: resolvedTarget, clients: [...new Set(rawClients)] };
 }
 
 function buildMergedMcpPayload(mcpPath, serverSpec) {
@@ -275,6 +291,62 @@ function uninstallMcpEntry(mcpPath, relPath, removedFiles, updatedFiles) {
   updatedFiles.push(relPath);
 }
 
+function buildGrokConfigPayload(tomlPath, serverSpec) {
+  const block = [
+    GROK_BLOCK_BEGIN,
+    '[mcp_servers.joy-media-local]',
+    `command = ${JSON.stringify(serverSpec.command)}`,
+    `args = [${serverSpec.args.map((a) => JSON.stringify(a)).join(', ')}]`,
+    GROK_BLOCK_END,
+  ].join('\n');
+
+  if (!existsSync(tomlPath)) {
+    return Buffer.from(`${block}\n`, 'utf8');
+  }
+  const existing = readRegularFileChecked(tomlPath).toString('utf8');
+  const beginIdx = existing.indexOf(GROK_BLOCK_BEGIN);
+  const endIdx = beginIdx === -1 ? -1 : existing.indexOf(GROK_BLOCK_END, beginIdx);
+  if (beginIdx !== -1 && endIdx !== -1) {
+    const afterEnd = endIdx + GROK_BLOCK_END.length;
+    const updated = `${existing.slice(0, beginIdx)}${block}${existing.slice(afterEnd)}`;
+    return Buffer.from(updated.endsWith('\n') ? updated : `${updated}\n`, 'utf8');
+  }
+  if (/^\s*\[mcp_servers\.joy-media-local\]\s*$/mu.test(existing)) {
+    throw new KitCliError(
+      'EXISTING_GROK_SERVER',
+      `Existing "${tomlPath}" already defines [mcp_servers.joy-media-local] outside kit markers; refusing to overwrite.`,
+      1,
+    );
+  }
+  const trimmed = existing.replace(/\s+$/u, '');
+  const next = trimmed.length === 0 ? `${block}\n` : `${trimmed}\n\n${block}\n`;
+  return Buffer.from(next, 'utf8');
+}
+
+function uninstallGrokEntry(tomlPath, relPath, removedFiles, updatedFiles) {
+  if (!existsSync(tomlPath)) return;
+  const existing = readRegularFileChecked(tomlPath).toString('utf8');
+  const beginIdx = existing.indexOf(GROK_BLOCK_BEGIN);
+  const endIdx = beginIdx === -1 ? -1 : existing.indexOf(GROK_BLOCK_END, beginIdx);
+  if (beginIdx === -1 || endIdx === -1) return;
+
+  const before = existing.slice(0, beginIdx).replace(/[ \t\r\n]+$/u, '');
+  const after = existing.slice(endIdx + GROK_BLOCK_END.length).replace(/^[ \t\r\n]+/u, '');
+  const remaining =
+    before.length === 0
+      ? after
+      : after.length === 0
+        ? before
+        : `${before}\n\n${after}`;
+  if (remaining.trim().length === 0) {
+    unlinkSync(tomlPath);
+    removedFiles.push(relPath);
+    return;
+  }
+  writeAtomicConfinedFile(tomlPath, Buffer.from(remaining.endsWith('\n') ? remaining : `${remaining}\n`, 'utf8'));
+  updatedFiles.push(relPath);
+}
+
 function removeEmptyDirs(targetRoot, relDirs, removedDirs) {
   for (const relDir of relDirs) {
     const absDir = join(targetRoot, relDir);
@@ -292,7 +364,7 @@ function removeEmptyDirs(targetRoot, relDirs, removedDirs) {
 }
 
 function runInstall(argv) {
-  const usage = 'usage: install-kit.mjs install <targetDir> [--client all|codex|claude|cursor] [--json]';
+  const usage = `usage: install-kit.mjs install <targetDir> [--client ${USAGE_CLIENT_LIST}] [--json]`;
   const { targetDir, clients } = parseKitArgs(argv, usage);
   const kitRoot = resolve(fileURLToPath(new URL('../', import.meta.url)));
   assertNoSymlinksAlongPath(kitRoot);
@@ -365,6 +437,27 @@ function runInstall(argv) {
     );
     manifests.cursor = '.cursor/mcp.json';
   }
+  if (clients.includes('gemini')) {
+    writeTracked(
+      join('.gemini', 'settings.json'),
+      buildMergedMcpPayload(join(targetDir, '.gemini', 'settings.json'), serverSpec),
+    );
+    manifests.gemini = '.gemini/settings.json';
+  }
+  if (clients.includes('qwen')) {
+    writeTracked(
+      join('.qwen', 'settings.json'),
+      buildMergedMcpPayload(join(targetDir, '.qwen', 'settings.json'), serverSpec),
+    );
+    manifests.qwen = '.qwen/settings.json';
+  }
+  if (clients.includes('grok')) {
+    writeTracked(
+      join('.grok', 'config.toml'),
+      buildGrokConfigPayload(join(targetDir, '.grok', 'config.toml'), serverSpec),
+    );
+    manifests.grok = '.grok/config.toml';
+  }
 
   process.stdout.write(
     `${JSON.stringify({
@@ -387,7 +480,7 @@ function runInstall(argv) {
 }
 
 function runUninstall(argv) {
-  const usage = 'usage: install-kit.mjs uninstall <targetDir> [--client all|codex|claude|cursor] [--json]';
+  const usage = `usage: install-kit.mjs uninstall <targetDir> [--client ${USAGE_CLIENT_LIST}] [--json]`;
   const { targetDir, clients } = parseKitArgs(argv, usage);
   assertNoSymlinksAlongPath(targetDir);
 
@@ -438,6 +531,20 @@ function runUninstall(argv) {
     if (clients.includes('cursor')) {
       uninstallMcpEntry(join(targetDir, '.cursor', 'mcp.json'), '.cursor/mcp.json', removedFiles, updatedFiles);
     }
+    if (clients.includes('gemini')) {
+      uninstallMcpEntry(
+        join(targetDir, '.gemini', 'settings.json'),
+        '.gemini/settings.json',
+        removedFiles,
+        updatedFiles,
+      );
+    }
+    if (clients.includes('qwen')) {
+      uninstallMcpEntry(join(targetDir, '.qwen', 'settings.json'), '.qwen/settings.json', removedFiles, updatedFiles);
+    }
+    if (clients.includes('grok')) {
+      uninstallGrokEntry(join(targetDir, '.grok', 'config.toml'), '.grok/config.toml', removedFiles, updatedFiles);
+    }
     uninstallMcpEntry(join(targetDir, '.mcp.json'), '.mcp.json', removedFiles, updatedFiles);
 
     removeEmptyDirs(
@@ -446,11 +553,15 @@ function runUninstall(argv) {
         join('skills', 'joy-media-desktop'),
         join('skills', 'joy-media-cli'),
         join('skills', 'joy-film-craft'),
+        join('skills', 'joy-media-assets'),
         'skills',
         '.joy-media-kit',
         '.codex-plugin',
         '.claude-plugin',
         '.cursor',
+        '.gemini',
+        '.qwen',
+        '.grok',
       ],
       removedDirs,
     );
@@ -483,7 +594,7 @@ try {
   } else {
     throw new KitCliError(
       'USAGE_ERROR',
-      'usage: install-kit.mjs <install|uninstall> <targetDir> [--client all|codex|claude|cursor] [--json]',
+      `usage: install-kit.mjs <install|uninstall> <targetDir> [--client ${USAGE_CLIENT_LIST}] [--json]`,
       2,
     );
   }
